@@ -1,0 +1,12 @@
+@"
+.env
+session_string.txt
+permissions.json
+*.pyc
+__pycache__/
+stockfish*.exe
+ccw_analysis_*.txt
+game_*.pgn
+"@ | Out-File -FilePath .gitignore -Encoding utf8*.session 
+*.session 
+*.session-journal 
