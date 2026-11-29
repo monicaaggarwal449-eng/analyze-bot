@@ -1,2 +1,5 @@
 telethon
+python-chess
+httpx
 playwright
+python-dotenv
