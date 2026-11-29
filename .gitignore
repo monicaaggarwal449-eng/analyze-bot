@@ -1,12 +1,10 @@
-@"
-.env
-session_string.txt
-permissions.json
-*.pyc
-__pycache__/
-stockfish*.exe
-ccw_analysis_*.txt
-game_*.pgn
-"@ | Out-File -FilePath .gitignore -Encoding utf8*.session 
-*.session 
-*.session-journal 
+(
+echo .env
+echo *.pyc
+echo __pycache__/
+echo stockfish*.exe
+echo ccw_analysis_*.txt
+echo game_*.pgn
+echo *.session
+echo *.session-journal
+) > .gitignore
