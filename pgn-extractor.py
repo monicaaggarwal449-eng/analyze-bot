@@ -29,7 +29,10 @@ from telethon.errors import (
 )
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
-from telethon.tl.types import KeyboardButtonUrl
+try:
+    from telethon.tl.types import KeyboardButtonUrl
+except ImportError:
+    KeyboardButtonUrl = None
 
 
 load_dotenv()
@@ -583,7 +586,7 @@ async def resolve_game_url_from_message(chat_id: int, message) -> Optional[str]:
     if rows:
         for row in rows:
             for btn in getattr(row, "buttons", None) or []:
-                if isinstance(btn, KeyboardButtonUrl):
+                if KeyboardButtonUrl is not None and isinstance(btn, KeyboardButtonUrl):
                     btn_url = _normalize_and_validate_url(
                         getattr(btn, "url", None),
                         require_game_hint=False,
@@ -976,7 +979,6 @@ class ClassificationConfig:
     brilliant_max_ep_loss: float = BRILLIANT_MAX_EP_LOSS
     brilliant_min_after_ep: float = BRILLIANT_MIN_AFTER_EP
     brilliant_max_before_ep: float = BRILLIANT_MAX_BEFORE_EP
-    brilliant_max_opp_ep_after: float = 0.42
 
     great_ep_gain_min: float = GREAT_EP_GAIN_MIN
     great_max_ep_loss: float = GREAT_MAX_EP_LOSS
@@ -988,9 +990,11 @@ class ClassificationConfig:
 
 
 @dataclass
-class SacrificeCandidate:
-    piece_sacrificed: str
-    material_offered: int
+class OfferedPiece:
+    square: chess.Square
+    piece_type: chess.PieceType
+    piece_name: str
+    net_loss: int
     is_exchange_sacrifice: bool
     capture_moves: tuple[chess.Move, ...]
 
@@ -1137,66 +1141,167 @@ def _is_opening_book_move(
         return False
 
 
-def _find_sacrifice_candidate(
+def _exchange_balance(
+    board: chess.Board,
+    target_sq: chess.Square,
+    defender: chess.Color,
+) -> int:
+    """
+    Static/minimax legal capture sequence on `target_sq` from `defender`'s perspective.
+    Returns net material change for `defender` (negative means `defender` loses material).
+    """
+    sim = board.copy()
+    initial_mat = _material_balance_for(sim, defender)
+
+    def _recurse(b: chess.Board, first_ply: bool = False) -> int:
+        captures = [
+            m
+            for m in b.legal_moves
+            if m.to_square == target_sq and b.is_capture(m)
+        ]
+        if not captures:
+            return _material_balance_for(b, defender) - initial_mat
+
+        captures.sort(
+            key=lambda m: _PIECE_VALUES.get(
+                b.piece_at(m.from_square).piece_type
+                if b.piece_at(m.from_square)
+                else chess.PAWN,
+                0,
+            )
+        )
+        best_cap = captures[0]
+        b.push(best_cap)
+        score = _recurse(b, first_ply=False)
+        b.pop()
+
+        if first_ply:
+            return score
+
+        stand_pat = _material_balance_for(b, defender) - initial_mat
+        if b.turn == defender:
+            return max(stand_pat, score)
+        return min(stand_pat, score)
+
+    return _recurse(sim, first_ply=True)
+
+
+def _sacrifice_offers(
     board_before: chess.Board,
     move: chess.Move,
-) -> Optional[SacrificeCandidate]:
-    moved_piece = board_before.piece_at(move.from_square)
-    if moved_piece is None or moved_piece.piece_type in (chess.PAWN, chess.KING):
-        return None
-
-    moved_value = _PIECE_VALUES.get(moved_piece.piece_type, 0)
-    captured_piece = board_before.piece_at(move.to_square)
-    captured_value = (
-        _PIECE_VALUES.get(captured_piece.piece_type, 0)
-        if captured_piece is not None
-        else 0
-    )
-
-    is_exchange_sacrifice = (
-        moved_piece.piece_type == chess.ROOK
-        and captured_piece is not None
-        and captured_piece.piece_type in (chess.KNIGHT, chess.BISHOP)
-    )
-    net_piece_offer = moved_value - captured_value
-    is_piece_offer = (
-        moved_piece.piece_type in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN)
-        and net_piece_offer >= 2
-    )
-
-    if not (is_exchange_sacrifice or is_piece_offer):
-        return None
-
+    mover: chess.Color,
+) -> list[OfferedPiece]:
+    """
+    Examines all legally capturable non-pawn pieces of `mover` after `move` is played,
+    capturing direct sacrifices, discovered sacrifices, quiet sacrifices, pawn/king
+    moves unprotecting a piece, and exchange sacrifices.
+    """
     after_board = board_before.copy()
     after_board.push(move)
 
-    capture_moves = tuple(
-        m
-        for m in after_board.legal_moves
-        if m.to_square == move.to_square and after_board.is_capture(m)
-    )
-    if not capture_moves:
-        return None
-
-    return SacrificeCandidate(
-        piece_sacrificed=_PIECE_NAMES[moved_piece.piece_type],
-        material_offered=max(0, net_piece_offer),
-        is_exchange_sacrifice=is_exchange_sacrifice,
-        capture_moves=capture_moves,
+    captured_on_move = board_before.piece_at(move.to_square)
+    gain_on_move = (
+        _PIECE_VALUES.get(captured_on_move.piece_type, 0)
+        if captured_on_move is not None and captured_on_move.color != mover
+        else 0
     )
 
+    offers: list[OfferedPiece] = []
+    for sq, piece in after_board.piece_map().items():
+        if piece.color != mover or piece.piece_type in (chess.PAWN, chess.KING):
+            continue
 
-def _evaluate_sacrifice_candidate(
+        cap_moves = tuple(
+            m
+            for m in after_board.legal_moves
+            if m.to_square == sq and after_board.is_capture(m)
+        )
+        if not cap_moves:
+            continue
+
+        # Skip pieces that were already hanging with the same or worse static loss before `move`,
+        # unless `move` itself moved this piece or uncovered/unprotected it.
+        was_capturable_before = any(
+            m.to_square == sq and board_before.is_capture(m)
+            for m in board_before.legal_moves
+        )
+        before_see_loss = (
+            -_exchange_balance(board_before, sq, mover)
+            if was_capturable_before
+            else 0
+        )
+
+        see_delta = _exchange_balance(after_board, sq, mover)
+        net_loss = -(see_delta + gain_on_move)
+
+        if sq != move.to_square and was_capturable_before and net_loss <= before_see_loss:
+            continue
+
+        is_exchange_sac = (
+            piece.piece_type == chess.ROOK
+            and gain_on_move == 3
+            and net_loss >= 2
+        )
+        if net_loss >= 2 or is_exchange_sac:
+            offers.append(
+                OfferedPiece(
+                    square=sq,
+                    piece_type=piece.piece_type,
+                    piece_name=_PIECE_NAMES[piece.piece_type],
+                    net_loss=max(1, net_loss),
+                    is_exchange_sacrifice=is_exchange_sac,
+                    capture_moves=cap_moves,
+                )
+            )
+
+    offers.sort(key=lambda o: o.net_loss, reverse=True)
+    return offers
+
+
+def _rating_brilliant_tolerances(
+    elo: Optional[int],
+    cfg: ClassificationConfig,
+) -> tuple[float, float, float]:
+    if elo is None:
+        return (
+            cfg.brilliant_max_ep_loss,
+            cfg.brilliant_min_after_ep,
+            cfg.brilliant_max_before_ep,
+        )
+    if elo < 1200:
+        return (
+            min(0.05, cfg.brilliant_max_ep_loss + 0.02),
+            max(0.38, cfg.brilliant_min_after_ep - 0.07),
+            min(0.93, cfg.brilliant_max_before_ep + 0.03),
+        )
+    if elo < 1800:
+        return (
+            min(0.035, cfg.brilliant_max_ep_loss + 0.01),
+            max(0.42, cfg.brilliant_min_after_ep - 0.03),
+            cfg.brilliant_max_before_ep,
+        )
+    return (
+        cfg.brilliant_max_ep_loss,
+        cfg.brilliant_min_after_ep,
+        cfg.brilliant_max_before_ep,
+    )
+
+
+async def verify_brilliant(
     board_before: chess.Board,
     move: chess.Move,
     before_eval: PositionEval,
     after_eval: PositionEval,
     played_move_eval: Optional[PositionEval],
     mover: chess.Color,
-) -> SacrificeDiagnosis:
-    cand = _find_sacrifice_candidate(board_before, move)
-    if cand is None:
-        return SacrificeDiagnosis(
+    mover_elo: Optional[int],
+    cfg: ClassificationConfig,
+    engine_session: "EngineReviewSession",
+    loop: asyncio.AbstractEventLoop,
+) -> tuple[bool, SacrificeDiagnosis, str]:
+    offers = _sacrifice_offers(board_before, move, mover)
+    if not offers:
+        diag = SacrificeDiagnosis(
             is_genuine_sacrifice=False,
             is_exchange_sacrifice=False,
             is_immediately_capturable=False,
@@ -1205,129 +1310,177 @@ def _evaluate_sacrifice_candidate(
             material_offered=0,
             accepted_best_ep=None,
             declined_ep=None,
-            reason="Not a genuine sacrifice (normal move, trade, or piece not offered to capture).",
+            reason="Not a genuine sacrifice (no piece offered for net material loss).",
         )
+        return False, diag, diag.reason
 
-    after_board = board_before.copy()
-    after_board.push(move)
-
-    ep_before = before_eval.expected_points_for(mover)
-    effective_after = played_move_eval if played_move_eval is not None else after_eval
-    declined_mover_ep = effective_after.expected_points_for(mover)
-    ep_gain = declined_mover_ep - ep_before
-
-    best_accepted_mover_ep: Optional[float] = None
-    tactical_reply_found = False
-
-    for cap_move in cand.capture_moves[:4]:
-        cap_board = after_board.copy()
-        cap_board.push(cap_move)
-        mover_recaptures = [
-            rm
-            for rm in cap_board.legal_moves
-            if rm.to_square == cap_move.to_square and cap_board.is_capture(rm)
-        ]
-        gives_check_reply = any(cap_board.gives_check(rm) for rm in cap_board.legal_moves)
-        mat_after_cap = _material_balance_for(cap_board, mover)
-        mat_before = _material_balance_for(board_before, mover)
-        recovered_material = mat_after_cap >= (mat_before - 1)
-        if mover_recaptures or gives_check_reply or recovered_material:
-            tactical_reply_found = True
-
-        est_opp_ep = min(1.0, max(0.0, 1.0 - declined_mover_ep + 0.05))
-        mover_ep_after_cap = max(0.0, min(1.0, 1.0 - est_opp_ep))
-        if best_accepted_mover_ep is None or mover_ep_after_cap < best_accepted_mover_ep:
-            best_accepted_mover_ep = mover_ep_after_cap
-
-    opponent_should_accept = bool(
-        best_accepted_mover_ep is not None and (declined_mover_ep - best_accepted_mover_ep) >= 0.04
+    primary = offers[0]
+    max_ep_loss, min_after_ep, max_before_ep = _rating_brilliant_tolerances(
+        mover_elo, cfg
     )
 
-    if not tactical_reply_found and declined_mover_ep < 0.55:
-        return SacrificeDiagnosis(
+    ep_before = before_eval.expected_points_for(mover)
+    if ep_before >= max_before_ep:
+        diag = SacrificeDiagnosis(
             is_genuine_sacrifice=True,
-            is_exchange_sacrifice=cand.is_exchange_sacrifice,
+            is_exchange_sacrifice=primary.is_exchange_sacrifice,
             is_immediately_capturable=True,
-            opponent_should_accept=opponent_should_accept,
-            piece_sacrificed=cand.piece_sacrificed,
-            material_offered=cand.material_offered,
-            accepted_best_ep=round(best_accepted_mover_ep, 4) if best_accepted_mover_ep is not None else None,
-            declined_ep=round(declined_mover_ep, 4),
-            reason="Sacrifice is unsound (insufficient tactical compensation).",
+            opponent_should_accept=False,
+            piece_sacrificed=primary.piece_name,
+            material_offered=primary.net_loss,
+            accepted_best_ep=None,
+            declined_ep=None,
+            reason=(
+                f"Player was already overwhelmingly winning "
+                f"(EP before {ep_before:.2f} >= {max_before_ep:.2f})."
+            ),
         )
+        return False, diag, diag.reason
 
-    if not tactical_reply_found and ep_gain < 0.04:
-        return SacrificeDiagnosis(
-            is_genuine_sacrifice=False,
-            is_exchange_sacrifice=cand.is_exchange_sacrifice,
-            is_immediately_capturable=True,
-            opponent_should_accept=opponent_should_accept,
-            piece_sacrificed=cand.piece_sacrificed,
-            material_offered=cand.material_offered,
-            accepted_best_ep=round(best_accepted_mover_ep, 4) if best_accepted_mover_ep is not None else None,
-            declined_ep=round(declined_mover_ep, 4),
-            reason="No forcing tactical compensation or significant evaluation gain.",
-        )
-
-    return SacrificeDiagnosis(
-        is_genuine_sacrifice=True,
-        is_exchange_sacrifice=cand.is_exchange_sacrifice,
-        is_immediately_capturable=True,
-        opponent_should_accept=opponent_should_accept,
-        piece_sacrificed=cand.piece_sacrificed,
-        material_offered=cand.material_offered,
-        accepted_best_ep=round(best_accepted_mover_ep, 4) if best_accepted_mover_ep is not None else None,
-        declined_ep=round(declined_mover_ep, 4),
-        reason=(
-            f"Genuine {'exchange ' if cand.is_exchange_sacrifice else ''}"
-            f"{cand.piece_sacrificed.lower()} sacrifice with tactical compensation."
-        ),
+    deep_before = await engine_session.analyse_fen(
+        loop,
+        board_before.fen(),
+        label="brilliant deep before",
+        multipv=max(2, STOCKFISH_MULTIPV),
+        depth_override=STOCKFISH_DEEP_DEPTH,
+        time_override=STOCKFISH_DEEP_TIME_SEC,
+    )
+    deep_played = await engine_session.analyse_fen(
+        loop,
+        board_before.fen(),
+        label="brilliant deep played",
+        multipv=1,
+        depth_override=STOCKFISH_DEEP_DEPTH,
+        time_override=STOCKFISH_DEEP_TIME_SEC,
+        root_moves=[move],
     )
 
-
-def _evaluate_brilliant_move(
-    board_before: chess.Board,
-    move: chess.Move,
-    before_eval: PositionEval,
-    after_eval: PositionEval,
-    played_move_eval: Optional[PositionEval],
-    mover: chess.Color,
-    ep_loss: float,
-    cfg: ClassificationConfig,
-) -> tuple[bool, SacrificeDiagnosis, str]:
-    sac = _evaluate_sacrifice_candidate(
-        board_before, move, before_eval, after_eval, played_move_eval, mover
+    best_ep = max(
+        deep_before.expected_points_for(mover),
+        deep_played.expected_points_for(mover),
     )
-    if not sac.is_genuine_sacrifice:
-        return False, sac, sac.reason
-    if "unsound" in sac.reason.lower():
-        return False, sac, "Sacrifice is unsound."
-    if ep_loss > cfg.brilliant_max_ep_loss:
-        return (
-            False,
-            sac,
-            f"Played move is not close enough to best (EP loss {ep_loss:.3f} > {cfg.brilliant_max_ep_loss:.3f}).",
-        )
-    ep_before = before_eval.expected_points_for(mover)
-    if ep_before >= cfg.brilliant_max_before_ep:
-        return (
-            False,
-            sac,
-            f"Player was already overwhelmingly winning (EP before {ep_before:.2f} >= {cfg.brilliant_max_before_ep:.2f}).",
-        )
-    effective_after = played_move_eval if played_move_eval is not None else after_eval
-    ep_after = effective_after.expected_points_for(mover)
-    opp_ep_after = effective_after.expected_points_for(not mover)
-    if ep_after < cfg.brilliant_min_after_ep or opp_ep_after > cfg.brilliant_max_opp_ep_after:
-        return False, sac, f"Resulting position is bad or unsound (EP after {ep_after:.2f})."
+    ep_after = deep_played.expected_points_for(mover)
+    ep_loss = max(0.0, best_ep - ep_after)
 
+    if ep_loss > max_ep_loss:
+        diag = SacrificeDiagnosis(
+            is_genuine_sacrifice=True,
+            is_exchange_sacrifice=primary.is_exchange_sacrifice,
+            is_immediately_capturable=True,
+            opponent_should_accept=True,
+            piece_sacrificed=primary.piece_name,
+            material_offered=primary.net_loss,
+            accepted_best_ep=round(ep_after, 4),
+            declined_ep=round(ep_after, 4),
+            reason=(
+                f"Played move is not close enough to best at deep search "
+                f"(EP loss {ep_loss:.3f} > {max_ep_loss:.3f})."
+            ),
+        )
+        return False, diag, diag.reason
+
+    if ep_after < min_after_ep:
+        diag = SacrificeDiagnosis(
+            is_genuine_sacrifice=True,
+            is_exchange_sacrifice=primary.is_exchange_sacrifice,
+            is_immediately_capturable=True,
+            opponent_should_accept=True,
+            piece_sacrificed=primary.piece_name,
+            material_offered=primary.net_loss,
+            accepted_best_ep=round(ep_after, 4),
+            declined_ep=round(ep_after, 4),
+            reason=(
+                f"Resulting position after sacrifice is below threshold "
+                f"(EP after {ep_after:.2f} < {min_after_ep:.2f})."
+            ),
+        )
+        return False, diag, diag.reason
+
+    other_eps = [
+        ep for u, ep in deep_before.alt_moves_ep.items() if u != move.uci()
+    ]
+    if other_eps and max(other_eps) >= 0.88 and (ep_after - max(other_eps)) < 0.03:
+        diag = SacrificeDiagnosis(
+            is_genuine_sacrifice=True,
+            is_exchange_sacrifice=primary.is_exchange_sacrifice,
+            is_immediately_capturable=True,
+            opponent_should_accept=False,
+            piece_sacrificed=primary.piece_name,
+            material_offered=primary.net_loss,
+            accepted_best_ep=round(ep_after, 4),
+            declined_ep=round(ep_after, 4),
+            reason="Multiple routine alternatives already maintain a decisive advantage.",
+        )
+        return False, diag, diag.reason
+
+    child = board_before.copy()
+    child.push(move)
+    accept_moves = list({cap for off in offers for cap in off.capture_moves})
+    accept_set = {m.uci() for m in accept_moves}
+    decline_moves = [m for m in child.legal_moves if m.uci() not in accept_set]
+
+    accepted_eval = await engine_session.analyse_fen(
+        loop,
+        child.fen(),
+        label="brilliant deep accepted",
+        multipv=1,
+        depth_override=STOCKFISH_DEEP_DEPTH,
+        time_override=STOCKFISH_DEEP_TIME_SEC,
+        root_moves=accept_moves,
+    )
+    accepted_mover_ep = accepted_eval.expected_points_for(mover)
+
+    if decline_moves:
+        declined_eval = await engine_session.analyse_fen(
+            loop,
+            child.fen(),
+            label="brilliant deep declined",
+            multipv=1,
+            depth_override=STOCKFISH_DEEP_DEPTH,
+            time_override=STOCKFISH_DEEP_TIME_SEC,
+            root_moves=decline_moves,
+        )
+        declined_mover_ep = declined_eval.expected_points_for(mover)
+    else:
+        declined_mover_ep = accepted_mover_ep
+
+    if accepted_mover_ep < min_after_ep or declined_mover_ep < min_after_ep:
+        diag = SacrificeDiagnosis(
+            is_genuine_sacrifice=True,
+            is_exchange_sacrifice=primary.is_exchange_sacrifice,
+            is_immediately_capturable=True,
+            opponent_should_accept=True,
+            piece_sacrificed=primary.piece_name,
+            material_offered=primary.net_loss,
+            accepted_best_ep=round(accepted_mover_ep, 4),
+            declined_ep=round(declined_mover_ep, 4),
+            reason=(
+                f"Engine refutation found when "
+                f"{'accepted' if accepted_mover_ep < min_after_ep else 'declined'} "
+                f"(accepted EP {accepted_mover_ep:.2f}, declined EP {declined_mover_ep:.2f})."
+            ),
+        )
+        return False, diag, diag.reason
+
+    opp_should_accept = (declined_mover_ep - accepted_mover_ep) >= 0.03
     detail = (
-        f"Sound {'exchange ' if sac.is_exchange_sacrifice else ''}"
-        f"{(sac.piece_sacrificed or 'piece').lower()} sacrifice "
-        f"({'accept harmful' if not sac.opponent_should_accept else 'compensation verified'}, "
+        f"Verified {'exchange ' if primary.is_exchange_sacrifice else ''}"
+        f"{primary.piece_name.lower()} sacrifice "
+        f"(accepted EP {accepted_mover_ep:.2f}, declined EP {declined_mover_ep:.2f}, "
         f"EP {ep_before:.2f} -> {ep_after:.2f})."
     )
-    return True, sac, detail
+    diag = SacrificeDiagnosis(
+        is_genuine_sacrifice=True,
+        is_exchange_sacrifice=primary.is_exchange_sacrifice,
+        is_immediately_capturable=True,
+        opponent_should_accept=opp_should_accept,
+        piece_sacrificed=primary.piece_name,
+        material_offered=primary.net_loss,
+        accepted_best_ep=round(accepted_mover_ep, 4),
+        declined_ep=round(declined_mover_ep, 4),
+        reason=detail,
+    )
+    return True, diag, detail
 
 
 def _evaluate_great_move(
@@ -1508,20 +1661,14 @@ def classify_move(
             f"Expected points dipped by {ep_loss:.2f} (best: {best_move_san or 'N/A'}).",
         )
 
-    is_brilliant, sac_diag, brill_reason = _evaluate_brilliant_move(
-        board_before, move, before_eval, after_eval, played_move_eval, mover, ep_loss, config
-    )
-    if is_brilliant:
-        return _build("Brilliant", True, brill_reason, sac_diag=sac_diag)
-
     is_great, great_reason = _evaluate_great_move(
         board_before, move, before_eval, after_eval, played_move_eval, mover, ep_loss, config
     )
     if is_great and great_reason:
-        return _build("Great", True, great_reason, sac_diag=sac_diag)
+        return _build("Great", True, great_reason)
 
     if _is_opening_book_move(board_before, move, book_reader):
-        return _build("Book", False, "Verified in configured opening book.", sac_diag=sac_diag)
+        return _build("Book", False, "Verified in configured opening book.")
 
     is_exact_top = before_eval.best_move == move
     is_near_best = (
@@ -1530,11 +1677,11 @@ def classify_move(
         and (cp_loss is None or cp_loss <= config.best_cp_tolerance)
     )
     if is_exact_top:
-        return _build("Best", False, "Top engine choice.", sac_diag=sac_diag)
+        return _build("Best", False, "Top engine choice.")
     if is_near_best or ep_loss <= config.excellent_ep_max:
-        return _build("Excellent", False, f"Near-best move (EP loss {ep_loss:.2f}).", sac_diag=sac_diag)
+        return _build("Excellent", False, f"Near-best move (EP loss {ep_loss:.2f}).")
 
-    return _build("Good", False, f"Playable move (EP loss {ep_loss:.2f}).", sac_diag=sac_diag)
+    return _build("Good", False, f"Playable move (EP loss {ep_loss:.2f}).")
 
 
 # ---------------------------------------------------------------------------
@@ -2017,7 +2164,7 @@ async def run_full_analysis_pipeline(event, status_msg=None) -> tuple[str, str]:
         except Exception as exc:
             logger.warning("Failed opening book at %s: %s", OPENING_BOOK_PATH, exc)
 
-    eval_cache: dict[str, PositionEval] = {}
+    eval_cache: dict[tuple[str, int], PositionEval] = {}
     loop = asyncio.get_running_loop()
     engine_session = EngineReviewSession(
         binary_path=STOCKFISH_PATH,
@@ -2046,14 +2193,17 @@ async def run_full_analysis_pipeline(event, status_msg=None) -> tuple[str, str]:
             *,
             multipv: Optional[int] = None,
         ) -> PositionEval:
+            eff_mpv = multipv if multipv is not None else STOCKFISH_MULTIPV
             fen = board_state.fen()
-            cached = eval_cache.get(fen)
-            if cached is not None and (multipv is None or multipv <= 1 or cached.alt_moves_ep):
-                return cached
+            key = (fen, eff_mpv)
+            if key in eval_cache:
+                return eval_cache[key]
 
             await ensure_engine()
-            pos_eval = await engine_session.analyse_fen(loop, fen, label=pos_tag, multipv=multipv)
-            eval_cache[fen] = pos_eval
+            pos_eval = await engine_session.analyse_fen(
+                loop, fen, label=pos_tag, multipv=eff_mpv
+            )
+            eval_cache[key] = pos_eval
             return pos_eval
 
         classified: list[ClassifiedMove] = []
@@ -2061,6 +2211,7 @@ async def run_full_analysis_pipeline(event, status_msg=None) -> tuple[str, str]:
         prev_classified: Optional[ClassifiedMove] = None
         total_plies = len(parsed.moves)
         last_reported_bucket = 0
+        cfg = ClassificationConfig()
 
         for ply_idx, (board_before, move) in enumerate(parsed.moves):
             current_ply = ply_idx + 1
@@ -2071,7 +2222,10 @@ async def run_full_analysis_pipeline(event, status_msg=None) -> tuple[str, str]:
 
             before_eval = (
                 prev_after_eval
-                if (prev_after_eval is not None and prev_after_eval.alt_moves_ep)
+                if (
+                    prev_after_eval is not None
+                    and len(prev_after_eval.alt_moves_ep) >= min(STOCKFISH_MULTIPV, len(list(board_before.legal_moves)))
+                )
                 else await get_eval_cached(
                     board_before, f"ply {current_ply} before", multipv=STOCKFISH_MULTIPV
                 )
@@ -2113,9 +2267,10 @@ async def run_full_analysis_pipeline(event, status_msg=None) -> tuple[str, str]:
                 played_move_eval=played_root_eval,
                 prev_move=prev_classified,
                 book_reader=book_reader,
+                cfg=cfg,
             )
 
-            if cm.label in ("Brilliant", "Great", "Miss"):
+            if cm.label in ("Great", "Miss"):
                 await ensure_engine()
                 deep_after = await engine_session.analyse_fen(
                     loop,
@@ -2135,7 +2290,36 @@ async def run_full_analysis_pipeline(event, status_msg=None) -> tuple[str, str]:
                     played_move_eval=deep_after,
                     prev_move=prev_classified,
                     book_reader=book_reader,
+                    cfg=cfg,
                 )
+
+            if cm.label not in ("Forced", "Blunder", "Mistake", "Miss", "Inaccuracy"):
+                if _sacrifice_offers(board_before, move, mover):
+                    await ensure_engine()
+                    mover_elo = (
+                        engine_session.white_elo
+                        if mover == chess.WHITE
+                        else engine_session.black_elo
+                    )
+                    is_brill, sac_diag, brill_reason = await verify_brilliant(
+                        board_before=board_before,
+                        move=move,
+                        before_eval=before_eval,
+                        after_eval=after_eval,
+                        played_move_eval=played_root_eval,
+                        mover=mover,
+                        mover_elo=mover_elo,
+                        cfg=cfg,
+                        engine_session=engine_session,
+                        loop=loop,
+                    )
+                    cm.sacrifice_info = sac_diag
+                    if is_brill:
+                        cm.label = "Brilliant"
+                        cm.tg_symbol = _TG_SYMBOLS["Brilliant"]
+                        cm.pgn_nag = _PGN_NAGS["Brilliant"]
+                        cm.is_critical = True
+                        cm.reason = brill_reason
 
             classified.append(cm)
             prev_classified = cm
